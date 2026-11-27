@@ -12,9 +12,9 @@
  *
  * 全程不依赖 git / gh 命令行；只用 Node >= 18 的 fetch。
  */
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { join, relative, resolve, basename, sep } from 'node:path';
-import { homedir } from 'node:os';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { join, relative, resolve, basename, sep, dirname } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import {
   api,
   deviceLogin,
@@ -28,7 +28,6 @@ import {
   readToken,
   saveToken,
   tokenHint,
-  TOKEN_PATH,
 } from './lib/github.mjs';
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', '.dsh-uploads', '.cache']);
@@ -70,11 +69,13 @@ function requireToken() {
 }
 
 function slugify(name) {
-  return String(name)
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 90) || 'repo';
+  return (
+    String(name)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 90) || 'repo'
+  );
 }
 
 function walkFiles(root) {
@@ -105,8 +106,7 @@ function detectKindFromFileList(paths) {
   const hasRootSkill = paths.includes('SKILL.md');
   const hasNestedSkill = paths.some((p) => p.endsWith('/SKILL.md') && p.split('/').length === 2);
   if (hasRootSkill || hasNestedSkill) return 'skill';
-  const hasPackage = paths.includes('package.json');
-  if (hasPackage) return 'package';
+  if (paths.includes('package.json')) return 'package';
   return 'repo';
 }
 
@@ -139,8 +139,9 @@ function defaultSkillsRoot() {
 }
 
 function cacheRoot() {
-  const base = process.env.LOCALAPPDATA || join(homedir(), '.cache');
-  return join(base, 'dsh-github-publish', 'plugins');
+  // Kept inside the OS temp directory on purpose: sandboxed shells can write
+  // there, while %LOCALAPPDATA% is usually read-only for the agent.
+  return join(tmpdir(), 'dsh-github-publish', 'downloads');
 }
 
 function bumpPackageVersion(dir, version) {
@@ -198,7 +199,13 @@ async function cmdDetect(args) {
     const kind = detectKindFromFileList(files.map((f) => f.path));
     const meta = kind === 'skill' ? readSkillMeta(local) : {};
     const pkg = kind === 'package' ? JSON.parse(readFileSync(join(local, 'package.json'), 'utf8')) : null;
-    log(JSON.stringify({ kind: pkg?.dsh ? 'plugin' : kind, path: local, name: meta.name ?? pkg?.name ?? basename(local), files: files.length }, null, 2));
+    log(
+      JSON.stringify(
+        { kind: pkg?.dsh ? 'plugin' : kind, path: local, name: meta.name ?? pkg?.name ?? basename(local), files: files.length },
+        null,
+        2,
+      ),
+    );
     return;
   }
   const ref = parseRepoRef(target);
@@ -222,18 +229,17 @@ async function cmdInstall(args) {
   const token = readToken();
   const local = resolve(target);
   let sourceDir = local;
-  let repoSlug = '';
 
   if (!statSync(local, { throwIfNoEntry: false })?.isDirectory()) {
     const ref = parseRepoRef(target);
     if (!ref) fail('无法识别的目标，请给 GitHub 链接或本地目录');
-    repoSlug = `${ref.owner}/${ref.name}`;
+    const repoSlug = `${ref.owner}/${ref.name}`;
     const dest = join(cacheRoot(), ref.name);
     log(`下载 ${repoSlug} → ${dest}`);
     const { files } = await downloadRepoFiles({ repoSlug, token });
     for (const file of files) {
       const out = join(dest, file.path);
-      mkdirSync(join(out, '..'), { recursive: true });
+      mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, Buffer.from(file.base64, file.encoding === 'base64' ? 'base64' : 'utf8'));
     }
     sourceDir = dest;
@@ -249,7 +255,7 @@ async function cmdInstall(args) {
     const dest = join(args.dir || defaultSkillsRoot(), name);
     for (const file of files) {
       const out = join(dest, file.path);
-      mkdirSync(join(out, '..'), { recursive: true });
+      mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, readFileSync(file.full));
     }
     log(JSON.stringify({ installed: 'skill', name, path: dest, files: files.length, next: '新开一个 DSH 会话即可加载该技能' }, null, 2));
@@ -258,18 +264,24 @@ async function cmdInstall(args) {
 
   if (kind === 'package') {
     const pkg = JSON.parse(readFileSync(join(sourceDir, 'package.json'), 'utf8'));
-    const dest = join(cacheRoot(), pkg.name?.replace(/^@/, '').replace('/', '-') ?? basename(sourceDir));
+    const dest = join(cacheRoot(), String(pkg.name ?? basename(sourceDir)).replace(/^@/, '').replace('/', '-'));
     for (const file of files) {
       const out = join(dest, file.path);
-      mkdirSync(join(out, '..'), { recursive: true });
+      mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, readFileSync(file.full));
     }
-    log(JSON.stringify({
-      installed: 'plugin-package',
-      path: dest,
-      isDshBundle: Boolean(pkg.dsh?.bundle),
-      next: '让 agent 用 plugin_manager 的 install_bundle，target 传上面的 path；或 DSH → 插件 → 添加插件 选择该目录',
-    }, null, 2));
+    log(
+      JSON.stringify(
+        {
+          installed: 'plugin-package',
+          path: dest,
+          isDshBundle: Boolean(pkg.dsh?.bundle),
+          next: '让 agent 用 plugin_manager 的 install_bundle，target 传上面的 path；或 DSH → 插件 → 添加插件 选择该目录',
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -281,6 +293,10 @@ async function cmdPublish(args) {
   const version = typeof args.version === 'string' ? args.version.replace(/^v/, '') : '';
   if (!version) fail('用法: ghp publish <path> --version <x.y.z> [--name <repo>] [--owner <o>] [--private] [--notes <text>] [--dry-run]');
   if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) fail(`目录不存在: ${dir}`);
+  if (existsSync(join(dir, '.git'))) {
+    log('提示: 目录里有 .git。API 发布会生成新提交，本地 git 历史不会同步；');
+    log('      如果这个仓库平时用 git 管理，建议改用 git 提交并 push，避免两边分叉。');
+  }
 
   const token = requireToken();
   const me = await whoami(token);
@@ -296,16 +312,22 @@ async function cmdPublish(args) {
 
   const kind = detectKindFromFileList(files.map((f) => f.path));
   if (args['dry-run']) {
-    log(JSON.stringify({
-      dryRun: true,
-      repo: repoSlug,
-      tag,
-      kind,
-      files: files.length,
-      bumpedPackageJson: bumped,
-      skipped,
-      private: Boolean(args.private),
-    }, null, 2));
+    log(
+      JSON.stringify(
+        {
+          dryRun: true,
+          repo: repoSlug,
+          tag,
+          kind,
+          files: files.length,
+          bumpedPackageJson: bumped,
+          skipped,
+          private: Boolean(args.private),
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -398,12 +420,18 @@ async function main() {
   const command = args._[0];
   try {
     switch (command) {
-      case 'setup': return await cmdSetup(args);
-      case 'whoami': return await cmdWhoami();
-      case 'detect': return await cmdDetect(args);
-      case 'install': return await cmdInstall(args);
-      case 'publish': return await cmdPublish(args);
-      case 'status': return await cmdStatus(args);
+      case 'setup':
+        return await cmdSetup(args);
+      case 'whoami':
+        return await cmdWhoami();
+      case 'detect':
+        return await cmdDetect(args);
+      case 'install':
+        return await cmdInstall(args);
+      case 'publish':
+        return await cmdPublish(args);
+      case 'status':
+        return await cmdStatus(args);
       default:
         log('用法: ghp <setup|whoami|detect|install|publish|status> ...');
         log('  setup                       授权并保存 GitHub 令牌');
@@ -417,7 +445,7 @@ async function main() {
   } catch (err) {
     console.error(`失败: ${err.message}`);
     if (err.status === 401) console.error('令牌无效或已过期，请重新运行 setup。');
-    if (err.status === 403) console.error('权限不足：令牌需要 repo 权限（创建仓库还需 Administration 或 repo scope）。');
+    if (err.status === 403) console.error('权限不足：令牌需要 repo 权限。');
     process.exit(1);
   }
 }
